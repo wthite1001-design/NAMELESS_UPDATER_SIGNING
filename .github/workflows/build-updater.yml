@@ -18,6 +18,63 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Diagnose and restore permanent signing key
+        env:
+          PRIMARY_KEY: ${{ secrets.NAMELESS_UPDATER_SIGNING_SECRET }}
+          ALTERNATE_KEY: ${{ secrets.UPDATER_KEY_JSON }}
+          LEGACY_NAME_KEY: ${{ secrets.NAMELESS_FORMAL_SIGNING_SECRET }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import os, json, base64, pathlib, re, subprocess, hashlib
+          print('WORKFLOW_REVISION: updater-secret-check-v2', flush=True)
+          print('REPOSITORY: ' + os.environ.get('GITHUB_REPOSITORY', 'unknown'), flush=True)
+          print('EVENT: ' + os.environ.get('GITHUB_EVENT_NAME', 'unknown'), flush=True)
+          candidates = [('NAMELESS_UPDATER_SIGNING_SECRET', 'PRIMARY_KEY'), ('UPDATER_KEY_JSON', 'ALTERNATE_KEY'), ('NAMELESS_FORMAL_SIGNING_SECRET', 'LEGACY_NAME_KEY')]
+          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'nameless-updater.p12'
+          expected = os.environ['EXPECTED_CERT']
+          present = False
+          for name, var in candidates:
+              raw = os.environ.get(var, '')
+              if not raw.strip():
+                  print(name + ': MISSING', flush=True)
+                  continue
+              present = True
+              print(name + ': PRESENT', flush=True)
+              try:
+                  obj = json.loads(raw.strip())
+                  password = obj['password']
+                  encoded = obj['keystore_b64']
+                  if not re.fullmatch(r'[A-Za-z0-9_-]{32,100}', password): raise ValueError()
+                  key = base64.b64decode(encoded, validate=True)
+              except Exception:
+                  print(name + ': INVALID_SIGNING_SECRET', flush=True)
+                  continue
+              print('::add-mask::' + password, flush=True)
+              print('::add-mask::' + encoded, flush=True)
+              path.write_bytes(key)
+              path.chmod(0o600)
+              env = dict(os.environ, KEY_PASSWORD=password)
+              try:
+                  cert = subprocess.check_output(['keytool','-exportcert','-alias','nameless-updater','-keystore',str(path),'-storepass:env','KEY_PASSWORD'], env=env, stderr=subprocess.DEVNULL)
+              except subprocess.CalledProcessError:
+                  print(name + ': KEYSTORE_READ_FAILED', flush=True)
+                  path.unlink(missing_ok=True)
+                  continue
+              if hashlib.sha256(cert).hexdigest() != expected:
+                  print(name + ': SIGNING_KEY_MISMATCH', flush=True)
+                  path.unlink(missing_ok=True)
+                  continue
+              with open(os.environ['GITHUB_ENV'], 'a') as f:
+                  f.write(f'UPDATER_KEYSTORE={path}\nUPDATER_KEY_PASSWORD={password}\n')
+              print('KEY_CERT_MATCH: ' + name, flush=True)
+              break
+          else:
+              path.unlink(missing_ok=True)
+              if not present:
+                  raise SystemExit('SIGNING_KEY_MISSING: no configured candidate was passed to this workflow.')
+              raise SystemExit('NO_MATCHING_SIGNING_KEY: no candidate matched the expected updater certificate.')
+          PYCODE
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
@@ -43,39 +100,6 @@ jobs:
           mkdir -p updater
           unzip -oq NamelessUpdater_Project.zip -d updater
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > updater/local.properties
-      - name: Restore and verify permanent key
-        env:
-          SIGNING_SECRET: ${{ secrets.NAMELESS_UPDATER_SIGNING_SECRET }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PYCODE'
-          import os, json, base64, pathlib, re, subprocess, hashlib
-          raw = os.environ.get('SIGNING_SECRET', '')
-          if not raw.strip(): raise SystemExit('SIGNING_KEY_MISSING: configure repository secret first.')
-          try:
-              obj = json.loads(raw)
-              password = obj['password']
-              encoded = obj['keystore_b64']
-              if not re.fullmatch(r'[A-Za-z0-9_-]{32,100}', password): raise ValueError()
-              key = base64.b64decode(encoded, validate=True)
-          except Exception:
-              raise SystemExit('INVALID_SIGNING_SECRET') from None
-          print('::add-mask::' + password, flush=True)
-          print('::add-mask::' + encoded, flush=True)
-          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'nameless-updater.p12'
-          path.write_bytes(key)
-          path.chmod(0o600)
-          env = dict(os.environ, KEY_PASSWORD=password)
-          try:
-              cert = subprocess.check_output(['keytool','-exportcert','-alias','nameless-updater','-keystore',str(path),'-storepass:env','KEY_PASSWORD'], env=env, stderr=subprocess.DEVNULL)
-          except subprocess.CalledProcessError:
-              raise SystemExit('KEYSTORE_READ_FAILED') from None
-          if hashlib.sha256(cert).hexdigest() != os.environ['EXPECTED_CERT']:
-              raise SystemExit('SIGNING_KEY_MISMATCH: refusing to build.')
-          with open(os.environ['GITHUB_ENV'], 'a') as f:
-              f.write(f'UPDATER_KEYSTORE={path}\nUPDATER_KEY_PASSWORD={password}\n')
-          print('KEY_CERT_MATCH')
-          PYCODE
       - name: Build signed release APK
         working-directory: updater
         run: gradle --no-daemon assembleRelease
