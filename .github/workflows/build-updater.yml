@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build-updater:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       EXPECTED_CERT: "509f42aa46114a1e34b9b52a9ca1a1b12384f65fe8259be3fc66895aa9ca4ed1"
@@ -22,8 +22,21 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Prepare SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Prepare Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Verify SDK installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk"
+          test -f "$sdk/platforms/android-35/android.jar"
+          test -x "$sdk/build-tools/35.0.0/apksigner"
+          test -x "$sdk/build-tools/35.0.0/aapt"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
+          echo 'SDK_READY' 
       - name: Extract updater project
         run: |
           set -euo pipefail
@@ -77,9 +90,12 @@ jobs:
           python3 - <<'PYCODE'
           import os, re, pathlib
           s = (pathlib.Path(os.environ['RUNNER_TEMP'])/'updater-cert.txt').read_text()
-          matches = re.findall(r'^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$', s, re.M)
-          if len(matches) != 1 or matches[0].replace(':','').lower() != os.environ['EXPECTED_CERT']:
-              raise SystemExit('APK_CERT_MISMATCH_OR_PARSE_ERROR')
+          matches = re.findall(r'^\s*(?:V\d+(?:\.\d+)?\s+)?Signer(?:\s+#?\d+)?\s*:?\s+certificate SHA-256 digest:\s*([0-9a-fA-F:]+)[ \t]*$', s, re.M | re.I)
+          digests = {x.replace(':','').lower() for x in matches}
+          if not digests or any(len(x) != 64 for x in digests):
+              raise SystemExit('CERTIFICATE_PARSE_ERROR')
+          if digests != {os.environ['EXPECTED_CERT']}:
+              raise SystemExit('APK_CERT_MISMATCH')
           print('SIGNATURE_MATCH')
           PYCODE
           "$tools/aapt" dump badging "$apk" | grep -E "^package: name='com\.namelesscycle\.updater' "
