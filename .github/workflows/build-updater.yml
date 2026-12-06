@@ -1,1 +1,96 @@
-
+name: 無名輪迴｜永久簽章更新助手
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nameless-updater-release
+  cancel-in-progress: false
+jobs:
+  build-updater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      EXPECTED_CERT: "509f42aa46114a1e34b9b52a9ca1a1b12384f65fe8259be3fc66895aa9ca4ed1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Prepare SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Extract updater project
+        run: |
+          set -euo pipefail
+          mkdir -p updater
+          unzip -oq NamelessUpdater_Project.zip -d updater
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > updater/local.properties
+      - name: Restore and verify permanent key
+        env:
+          SIGNING_SECRET: ${{ secrets.NAMELESS_UPDATER_SIGNING_SECRET }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import os, json, base64, pathlib, re, subprocess, hashlib
+          raw = os.environ.get('SIGNING_SECRET', '')
+          if not raw.strip(): raise SystemExit('SIGNING_KEY_MISSING: configure repository secret first.')
+          try:
+              obj = json.loads(raw)
+              password = obj['password']
+              encoded = obj['keystore_b64']
+              if not re.fullmatch(r'[A-Za-z0-9_-]{32,100}', password): raise ValueError()
+              key = base64.b64decode(encoded, validate=True)
+          except Exception:
+              raise SystemExit('INVALID_SIGNING_SECRET') from None
+          print('::add-mask::' + password, flush=True)
+          print('::add-mask::' + encoded, flush=True)
+          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'nameless-updater.p12'
+          path.write_bytes(key)
+          path.chmod(0o600)
+          env = dict(os.environ, KEY_PASSWORD=password)
+          try:
+              cert = subprocess.check_output(['keytool','-exportcert','-alias','nameless-updater','-keystore',str(path),'-storepass:env','KEY_PASSWORD'], env=env, stderr=subprocess.DEVNULL)
+          except subprocess.CalledProcessError:
+              raise SystemExit('KEYSTORE_READ_FAILED') from None
+          if hashlib.sha256(cert).hexdigest() != os.environ['EXPECTED_CERT']:
+              raise SystemExit('SIGNING_KEY_MISMATCH: refusing to build.')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'UPDATER_KEYSTORE={path}\nUPDATER_KEY_PASSWORD={password}\n')
+          print('KEY_CERT_MATCH')
+          PYCODE
+      - name: Build signed release APK
+        working-directory: updater
+        run: gradle --no-daemon assembleRelease
+      - name: Verify APK signature and package
+        run: |
+          set -euo pipefail
+          apk=updater/app/build/outputs/apk/release/app-release.apk
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          test -s "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/updater-cert.txt"
+          cat "$RUNNER_TEMP/updater-cert.txt"
+          python3 - <<'PYCODE'
+          import os, re, pathlib
+          s = (pathlib.Path(os.environ['RUNNER_TEMP'])/'updater-cert.txt').read_text()
+          matches = re.findall(r'^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$', s, re.M)
+          if len(matches) != 1 or matches[0].replace(':','').lower() != os.environ['EXPECTED_CERT']:
+              raise SystemExit('APK_CERT_MISMATCH_OR_PARSE_ERROR')
+          print('SIGNATURE_MATCH')
+          PYCODE
+          "$tools/aapt" dump badging "$apk" | grep -E "^package: name='com\.namelesscycle\.updater' "
+          mkdir -p verified-output
+          cp "$apk" verified-output/NamelessUpdater.apk
+      - name: Upload verified updater APK only
+        uses: actions/upload-artifact@v4
+        with:
+          name: NamelessUpdater-Signed-APK
+          path: verified-output/NamelessUpdater.apk
+          if-no-files-found: error
+      - name: Remove temporary private key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nameless-updater.p12"
